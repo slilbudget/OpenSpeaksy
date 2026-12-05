@@ -190,6 +190,29 @@ def test_an_error_body_never_carries_the_request_back():
     assert "invalid_request_error" in text and "3051" in text
 
 
+def test_a_truncated_error_body_still_strips_echoed_dictation():
+    """A long echoed dictation overflows HTTP_BODY_READ_LIMIT and breaks JSON."""
+    secret = "СЕКРЕТНАЯ_ФРАЗА " * 300
+    body = json.dumps(
+        {"type": "invalid_request_error", "detail": [{"msg": "bad", "input": secret}]},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    assert len(body) > t.HTTP_BODY_READ_LIMIT
+    error = HTTPError(
+        "https://api.mistral.ai/v1/chat/completions",
+        422,
+        "Unprocessable Entity",
+        {},
+        io.BytesIO(body),
+    )
+    text = t._http_error_text(error)
+    assert "СЕКРЕТНАЯ_ФРАЗА" not in text
+    assert "invalid_request_error" in text
+
+    raw_tag = "validation failed: <dictation>\nсекретное слово\n</dictation>"
+    assert "секретное слово" not in t._without_echo(raw_tag)
+
+
 def test_a_null_text_block_does_not_break_a_translation():
     reply = {"choices": [{"message": {"content": [
         {"type": "thinking", "thinking": []},

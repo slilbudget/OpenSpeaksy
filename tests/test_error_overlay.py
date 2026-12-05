@@ -489,3 +489,123 @@ def test_a_flash_keeps_the_queue_it_covers(monkeypatch):
 def test_a_two_character_count_fits_the_arc():
     assert o._spinner_count("loading", 10) == "9+"
     assert o.COUNT_SIZE_WIDE < o.COUNT_SIZE
+
+
+def test_without_skylight_the_pill_stays_an_ordinary_window(monkeypatch):
+    """A private API that moved or vanished must never cost the pill."""
+    def missing(path):
+        raise OSError("no such library")
+
+    class _Win:
+        def windowNumber(self):
+            return 42
+
+    monkeypatch.setattr(o.ctypes.cdll, "LoadLibrary", missing)
+    assert o._lift_above_spaces(_Win()) is False
+
+
+def test_lift_above_spaces_uses_64bit_space_ids_and_cleans_up_on_error(monkeypatch):
+    """64-bit SLSSpaceID / CFDictionaryRef ABI, invalid window guard, and cleanup."""
+    class _Fn:
+        def __init__(self, impl):
+            self.impl = impl
+            self.argtypes = None
+            self.restype = "unset"
+
+        def __call__(self, *args):
+            return self.impl(*args)
+
+    calls = []
+
+    class _FakeSky:
+        def __init__(self, fail_add=False):
+            self.SLSMainConnectionID = _Fn(lambda: 7)
+            self.SLSSpaceCreate = _Fn(lambda cid, kind, opts: calls.append(("create", cid, kind, opts)) or (1 << 33))
+            self.SLSSpaceSetAbsoluteLevel = _Fn(lambda cid, sid, lvl: calls.append(("level", cid, sid, lvl)) or 0)
+            self.SLSShowSpaces = _Fn(lambda cid, arr: calls.append(("show", cid)))
+            self.SLSSpaceAddWindowsAndRemoveFromSpaces = _Fn(
+                lambda cid, sid, arr, flags: (_ for _ in ()).throw(RuntimeError("boom"))
+                if fail_add else calls.append(("add", cid, sid, flags))
+            )
+            self.SLSSpaceDestroy = _Fn(lambda cid, sid: calls.append(("destroy", cid, sid)) or 0)
+
+    class _Win:
+        def __init__(self, num):
+            self._num = num
+
+        def windowNumber(self):
+            return self._num
+
+    sky = _FakeSky()
+    monkeypatch.setattr(o.ctypes.cdll, "LoadLibrary", lambda path: sky)
+    assert o._lift_above_spaces(_Win(-1)) is False
+    assert calls == []                       # invalid windowNumber never creates a space
+
+    assert o._lift_above_spaces(_Win(99)) is True
+    assert sky.SLSSpaceCreate.restype is o.ctypes.c_uint64
+    assert sky.SLSSpaceCreate.argtypes == [o.ctypes.c_int32, o.ctypes.c_int32, o.ctypes.c_void_p]
+    assert sky.SLSSpaceSetAbsoluteLevel.argtypes[1] is o.ctypes.c_uint64
+    assert sky.SLSSpaceAddWindowsAndRemoveFromSpaces.argtypes[1] is o.ctypes.c_uint64
+    assert sky.SLSShowSpaces.restype is None
+    assert sky.SLSSpaceAddWindowsAndRemoveFromSpaces.restype is None
+    assert ("create", 7, 1, None) in calls
+    assert ("add", 7, 1 << 33, 7) in calls
+
+    calls.clear()
+    failing = _FakeSky(fail_add=True)
+    monkeypatch.setattr(o.ctypes.cdll, "LoadLibrary", lambda path: failing)
+    assert o._lift_above_spaces(_Win(99)) is False
+    assert ("destroy", 7, 1 << 33) in calls  # created space is destroyed on partial failure
+
+
+def test_overlay_survives_when_no_screen_is_available(monkeypatch):
+    """Display sleep / clamshell can leave NSScreen.mainScreen() as None."""
+    from Foundation import NSMakeRect
+
+    class _NoScreens:
+        @staticmethod
+        def mainScreen():
+            return None
+
+        @staticmethod
+        def screens():
+            return []
+
+    monkeypatch.setattr(o, "NSScreen", _NoScreens)
+    ov = o.Overlay()
+    assert ov._center() is None
+    assert ov._panel_origin() is None
+    ov._show("notice", None, "Copied · ⌘V")     # clean no-op, no AttributeError
+    assert ov._panel is None
+
+    view = o.OverlayView.alloc().initWithFrame_(NSMakeRect(0, 0, o.PANEL_W, o.PANEL_H))
+    assert view is not None
+
+
+def test_a_stale_flash_timer_after_shortening_does_not_hide_twice(monkeypatch):
+    ov, drawn, timers = _overlay(monkeypatch)
+    ov.flash_error("Long error message")
+    ov.show("recording")                        # arms a shortened timer for the same gen
+    ov.hide()                                   # base becomes None before flash ends
+    timers[-1].fn()                             # shortened timer ends flash -> hides
+    timers[0].fn()                              # original timer fires late -> must be a no-op
+    assert drawn.count("hidden") == 1
+
+
+def test_a_stale_hide_completion_does_not_cancel_a_newer_hide():
+    ov = o.Overlay()
+    invalidated = []
+
+    class _FakeTimer:
+        def invalidate(self):
+            invalidated.append(1)
+
+    ov._timer = _FakeTimer()
+    ov._hiding = True
+    ov._gen = 5
+    ov._on_hide_done(gen=4)                     # stale completion from an earlier hide
+    assert ov._hiding is True and ov._timer is not None and invalidated == []
+
+    ov._on_hide_done(gen=5)                     # current hide completes
+    assert ov._hiding is False and ov._timer is None and invalidated == [1]
+

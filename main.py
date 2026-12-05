@@ -830,6 +830,7 @@ def _clear_pending_failures(name):
         _pending_next_attempt.pop(name, None)
         _pending_attempt_count.pop(name, None)
         _pending_cancelled.discard(name)
+    _recovered_text.pop(name, None)
 
 
 def purge_expired_pending(paths):
@@ -1215,14 +1216,19 @@ def recover_pending_recordings():
     if not existing_dirs:
         return
 
-    # Clean up partial writes from a previous crash mid-save
-    for pending_dir in existing_dirs:
-        for tmp in pending_dir.glob("*.tmp"):
-            try:
-                tmp.unlink()
-                log(f"removed partial write: {tmp.name}")
-            except OSError as e:
-                log(f"remove partial write error {tmp.name}: {e}")
+    # Clean up partial writes from a previous crash mid-save, but never while a
+    # live on_key_up save holds _save_gate: its .tmp file is still being written.
+    if _save_gate.acquire(blocking=False):
+        try:
+            for pending_dir in existing_dirs:
+                for tmp in pending_dir.glob("*.tmp"):
+                    try:
+                        tmp.unlink()
+                        log(f"removed partial write: {tmp.name}")
+                    except OSError as e:
+                        log(f"remove partial write error {tmp.name}: {e}")
+        finally:
+            _save_gate.release()
 
     # A live take's WAV is its worker's. A take can end in the gap between
     # this pass deciding to run and the glob, and both transcribing the same
@@ -1258,7 +1264,13 @@ def recover_pending_recordings():
         return
 
     cutoff = time.time() - PENDING_AGE_WARN_DAYS * 86400
-    stale = sum(1 for p in paths if p.stat().st_mtime < cutoff)
+    stale = 0
+    for p in paths:
+        try:
+            if p.stat().st_mtime < cutoff:
+                stale += 1
+        except OSError:
+            pass
     if stale:
         log(
             f"WARNING: {stale} pending recording(s) older than "
@@ -1271,6 +1283,7 @@ def recover_pending_recordings():
     for index, path in enumerate(paths):
         if not is_valid_wav(path):
             quarantine_path(path, "corrupt WAV header")
+            _clear_pending_failures(path.name)
             continue
         mode = parse_pending_mode(path)
         if path.name in _recovered_text:
@@ -1293,6 +1306,7 @@ def recover_pending_recordings():
             # 5 minutes forever, and each attempt spends a key's quota slot
             # that live dictation needs. Set it aside instead of losing it.
             quarantine_path(path, f"rejected by the provider: {e}")
+            _clear_pending_failures(path.name)
             skipped += 1
             continue
         except Exception as e:
@@ -1325,19 +1339,24 @@ def recover_pending_recordings():
     if non_empty:
         combined = RECOVERY_SEPARATOR.join(t for _, t in non_empty)
         try:
-            # The gate covers the clipboard write only. The drain holds it
-            # across its own paste, so this can never land in the middle of
-            # one — and it never blocks that paste behind the network.
+            # The gate covers the clipboard write and deleting the delivered
+            # files, never the network calls. Settle BEFORE checking whether
+            # a take went live, so a take started during PASTE_SETTLE_SEC is
+            # never overwritten; delete before releasing the gate so
+            # _exit_when_idle cannot restart between the copy and the delete.
             with _clipboard_gate:
+                _settle_clipboard()
                 with state_lock:
                     live = state != "idle" or bool(_jobs)
                 if not live:
-                    _settle_clipboard()
                     copy_to_clipboard(combined)
+                    for path, _ in recovered:
+                        _recovered_text.pop(path.name, None)
+                        delete_pending_recording(path)
             if live:
-                # A take started while this pass was transcribing. Its paste
-                # would replace the recovered text a moment after it landed,
-                # and the files would be gone: keep both, deliver next pass.
+                # A take started while this pass was transcribing or settling.
+                # Its paste would replace the recovered text a moment after it
+                # landed, and the files would be gone: keep both, deliver next pass.
                 for path, text in recovered:
                     _recovered_text[path.name] = text
                 log(f"recovery deferred: a take is live; {len(recovered)} kept for the next pass")
@@ -1359,11 +1378,11 @@ def recover_pending_recordings():
             )
         except Exception as e:
             log(f"recovery notice error: {e}")
-
-    # Delete files only after a successful clipboard write (or on filtered-empty results)
-    for path, _ in recovered:
-        _recovered_text.pop(path.name, None)
-        delete_pending_recording(path)
+    else:
+        # Filtered-empty results (silence / hallucination): nothing to copy.
+        for path, _ in recovered:
+            _recovered_text.pop(path.name, None)
+            delete_pending_recording(path)
 
 
 def _all_pending_names(min_age_sec=0.0):
@@ -1435,7 +1454,9 @@ def cancel_everything(min_age=0.0):
         on_key_up(finish_keycode)
         with state_lock:
             for job_id in [i for i in _jobs if i > newest]:
-                del _jobs[job_id]
+                job = _jobs.pop(job_id)
+                if job.path is not None:
+                    voided.append(job.path.name)
 
     if stopped is not None:
         _refresh_overlay()

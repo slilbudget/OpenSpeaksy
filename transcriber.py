@@ -153,18 +153,25 @@ HTTP_BODY_READ_LIMIT = 4096
 HTTP_BODY_KEEP_CHARS = 500
 
 
+_RAW_INPUT_FIELD = re.compile(r'"input"\s*:.*', re.DOTALL)
+_RAW_DICTATION_TAG = re.compile(r"<dictation>.*", re.DOTALL)
+
+
 def _without_echo(raw):
     """
     A validation error can quote the request back ("input": the field's
     value), and for a chat call that value is the dictation. Error text goes
     to the log and the pill, where dictated words must never land, so a JSON
     body loses every "input" before it is kept. type and code stay: they are
-    what tells a capacity shortage from a spent quota.
+    what tells a capacity shortage from a spent quota. When a long echoed
+    dictation exceeds HTTP_BODY_READ_LIMIT, the read truncates mid-JSON and
+    json.loads fails — redact raw "input" / <dictation> tails too.
     """
     try:
         body = json.loads(raw)
     except ValueError:
-        return raw
+        redacted = _RAW_INPUT_FIELD.sub('"input": "[redacted]"', raw)
+        return _RAW_DICTATION_TAG.sub("<dictation>[redacted]", redacted)
 
     def strip(node):
         if isinstance(node, dict):

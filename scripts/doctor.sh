@@ -131,15 +131,17 @@ else
     fi
 fi
 
+need_mic=0
 if grep -q "microphone permission trusted: True" <<<"$block"; then
     ok "Microphone"
 elif grep -q "Microphone permission is denied" <<<"$block"; then
     bad "Microphone is blocked"
     fix "System Settings → Privacy & Security → Microphone → turn on OpenSpeaksy"
-    [[ $OPEN_PANES == 1 ]] && open "$PANE_MIC"
+    need_mic=1
 else
     bad "Microphone not answered yet"
     fix "click Allow in the macOS dialog (or turn on OpenSpeaksy in Microphone)"
+    need_mic=1
 fi
 
 if (( need_input || need_access )); then
@@ -153,10 +155,19 @@ if (( need_input || need_access )); then
     echo "  asks for the next one."
     echo "  If OpenSpeaksy is not listed, click + and pick (⇧⌘G pastes a path):"
     echo "    $APP"
+fi
+
+if (( need_mic || need_input || need_access )); then
     if [[ $OPEN_PANES == 1 ]]; then
         # One pane at a time: a second open replaces the first. Run again
-        # after this one is done for the next.
-        if (( need_input )); then open "$PANE_INPUT"; else open "$PANE_ACCESS"; fi
+        # after this one is done for the next, in the app's prompt order.
+        if (( need_mic )); then
+            open "$PANE_MIC"
+        elif (( need_input )); then
+            open "$PANE_INPUT"
+        else
+            open "$PANE_ACCESS"
+        fi
     else
         echo "  ./scripts/doctor.sh --open opens the pane to fix."
     fi

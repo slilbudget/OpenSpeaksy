@@ -53,7 +53,8 @@ fi
 # --- API keys ---------------------------------------------------------------
 
 step "Configuring Mistral API key"
-if [[ -z "${MISTRAL_API_KEY:-}" ]]; then
+MISTRAL_API_KEY="$(printf '%s' "${MISTRAL_API_KEY:-}" | tr -d '[:space:]')"
+if [[ -z "$MISTRAL_API_KEY" ]]; then
     cat <<EOF
     OpenSpeaksy uses Mistral for speech-to-text and translation.
     Create an API key at: https://console.mistral.ai/api-keys
@@ -64,6 +65,7 @@ if [[ -z "${MISTRAL_API_KEY:-}" ]]; then
 EOF
     read -rs -p "    Paste your Mistral API key: " MISTRAL_API_KEY
     echo
+    MISTRAL_API_KEY="$(printf '%s' "$MISTRAL_API_KEY" | tr -d '[:space:]')"
 fi
 [[ -n "$MISTRAL_API_KEY" ]] || fail "no Mistral API key provided"
 note "Got the Mistral key"
@@ -193,6 +195,10 @@ EOF
 # show where things stand. No --open here: the app's own prompt offers to
 # open System Settings, and a second window would only compete with it.
 for _ in $(seq 1 20); do
+    # If RotatingFileHandler rolled main.log over on start, line numbers
+    # restart at 1 and the previous file's line count no longer applies.
+    log_now="$( (wc -l < "$APP_LOG") 2>/dev/null || echo 0)"
+    [[ "$log_now" -lt "$log_before" ]] && log_before=0
     # || true: no log yet (or no match) is the normal first answer, and
     # under set -e with pipefail it would end the script right here.
     started="$(grep -n "OpenSpeaksy starting" "$APP_LOG" 2>/dev/null | tail -1 | cut -d: -f1 || true)"

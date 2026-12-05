@@ -472,3 +472,112 @@ class _ExitRecorder:
     def __getattr__(self, name):
         import os as _os
         return getattr(_os, name)
+
+
+def test_recovery_does_not_delete_tmp_file_while_a_save_is_in_flight(
+    recovery, monkeypatch, tmp_path
+):
+    """pending_retry_loop must never unlink a live on_key_up save's .tmp file."""
+    live_tmp = tmp_path / "20261205-000001-live.dictate.wav.tmp"
+    live_tmp.write_bytes(b"writing")
+
+    main._save_gate.acquire()
+    try:
+        main.recover_pending_recordings()
+        assert live_tmp.exists()
+    finally:
+        main._save_gate.release()
+
+    # Once no save is in flight, a leftover crash .tmp IS cleaned up.
+    main.recover_pending_recordings()
+    assert not live_tmp.exists()
+
+
+def test_recovery_defers_when_a_take_starts_during_clipboard_settle(
+    recovery, monkeypatch, tmp_path
+):
+    """
+    A new take starting during the 0.3 s settle sleep must not have recovery
+    write over the clipboard and delete the pending file behind its back.
+    """
+    wav = _wav(tmp_path / "20261205-000002-a.dictate.wav")
+    monkeypatch.setattr(
+        main.transcriber, "transcribe_dictation_sync", lambda *a, **k: "recovered "
+    )
+    monkeypatch.setattr(
+        main, "_settle_clipboard", lambda: setattr(main, "state", "recording")
+    )
+
+    main.recover_pending_recordings()
+
+    assert recovery == []
+    assert wav.exists()
+    assert main._recovered_text.get(wav.name) == "recovered "
+
+
+def test_recovery_deletes_delivered_files_under_the_clipboard_gate(
+    recovery, monkeypatch, tmp_path
+):
+    """_exit_when_idle takes _clipboard_gate, so deletion must finish under it."""
+    wav = _wav(tmp_path / "20261205-000003-a.dictate.wav")
+    monkeypatch.setattr(
+        main.transcriber, "transcribe_dictation_sync", lambda *a, **k: "text "
+    )
+    locked_on_delete = []
+    real_delete = main.delete_pending_recording
+
+    def tracked_delete(path):
+        locked_on_delete.append(main._clipboard_gate.locked())
+        real_delete(path)
+
+    monkeypatch.setattr(main, "delete_pending_recording", tracked_delete)
+
+    main.recover_pending_recordings()
+
+    assert locked_on_delete == [True]
+    assert not wav.exists()
+
+
+def test_recovery_clears_tracking_state_when_quarantining_rejected_file(
+    recovery, monkeypatch, tmp_path
+):
+    bad = _wav(tmp_path / "20261205-000004-bad.dictate.wav")
+    main._pending_failures[bad.name] = 2
+    main._pending_attempt_count[bad.name] = 2
+    monkeypatch.setattr(
+        main.transcriber,
+        "transcribe_dictation_sync",
+        lambda *a, **k: (_ for _ in ()).throw(RequestRejectedError("too large")),
+    )
+
+    main.recover_pending_recordings()
+
+    assert (tmp_path / "quarantine" / bad.name).exists()
+    assert bad.name not in main._pending_failures
+    assert bad.name not in main._pending_attempt_count
+
+
+def test_recovery_survives_file_vanishing_before_age_check(
+    recovery, monkeypatch, tmp_path
+):
+    """A pending file removed externally mid-pass must not abort recovery."""
+    vanished = _wav(tmp_path / "20261205-000005-gone.dictate.wav")
+    kept = _wav(tmp_path / "20261205-000006-ok.dictate.wav")
+    real_due = main._due_pending
+
+    def due_and_remove(paths):
+        result = real_due(paths)
+        vanished.unlink()                    # disappears right before stale-age stat
+        return result
+
+    monkeypatch.setattr(main, "_due_pending", due_and_remove)
+    monkeypatch.setattr(
+        main.transcriber, "transcribe_dictation_sync", lambda *a, **k: "kept "
+    )
+
+    main.recover_pending_recordings()
+
+    assert recovery == ["kept "]
+    assert not kept.exists()
+
+

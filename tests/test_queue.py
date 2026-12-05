@@ -525,6 +525,7 @@ def test_cancel_after_finalizing_a_recording_voids_its_take(q, monkeypatch, tmp_
     assert stopped == "recording"
     assert main._jobs == {}
     assert (tmp_path / "c.dictate.wav").exists()
+    assert "c.dictate.wav" in main._pending_cancelled
     # A worker that did start finds its job gone and pastes nothing.
     assert len(workers) == 1
     monkeypatch.setattr(main.transcriber, "transcribe_dictation_sync", lambda *a, **k: "x ")

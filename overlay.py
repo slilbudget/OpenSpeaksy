@@ -1,3 +1,5 @@
+import ctypes
+import logging
 import math
 import threading
 import time
@@ -20,9 +22,13 @@ from AppKit import (
     NSInsetRect, NSViewLayerContentsRedrawDuringViewResize,
     NSSound,
 )
-from Foundation import NSMakeRect, NSMakePoint, NSMakeSize, NSAttributedString, NSTimer
+from Foundation import (
+    NSArray, NSMakeRect, NSMakePoint, NSMakeSize, NSAttributedString, NSTimer,
+)
 from Quartz import CAMediaTimingFunction
 from PyObjCTools import AppHelper
+
+logger = logging.getLogger("openspeaksy")
 
 W, H = 70, 33
 PAD = 16        # side / bottom margin around the pill
@@ -285,6 +291,71 @@ def _circle_frame():
     return NSMakeRect((PANEL_W - H) / 2.0, PAD, H, H)
 
 
+# Switching Spaces (a swipe, or Ctrl+arrow) hides every ordinary window for
+# the ~0.3 s of the slide, whatever its level or collection behaviour
+# (measured: a level-1000 panel with CanJoinAllSpaces, Stationary or not,
+# Transient, even at the cursor's level, gone for 5-6 frames). A window in
+# a Space of its own with an absolute level stays on screen through it: the
+# technique notch apps use (github.com/Lakr233/SkyLightWindow, MIT). Private
+# SkyLight API, so any failure leaves the panel as it was. Level 100 is
+# SetupAssistant's: above every Space, below the lock screen (300).
+SKY_SPACE_LEVEL = 100
+SKYLIGHT = "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight"
+
+
+def _screen():
+    """Active screen, falling back to any connected screen (None when headless/asleep)."""
+    screen = NSScreen.mainScreen()
+    if screen is not None:
+        return screen
+    screens = NSScreen.screens()
+    return screens[0] if screens else None
+
+
+def _lift_above_spaces(window):
+    """Move `window` into a Space above all others; False if that failed."""
+    sky = None
+    connection = 0
+    space = 0
+    try:
+        window_number = window.windowNumber()
+        if not window_number or window_number <= 0:
+            raise OSError("window has no windowNumber yet")
+        sky = ctypes.cdll.LoadLibrary(SKYLIGHT)
+        sky.SLSMainConnectionID.restype = ctypes.c_int32
+        sky.SLSSpaceCreate.restype = ctypes.c_uint64
+        sky.SLSSpaceCreate.argtypes = [ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p]
+        sky.SLSSpaceSetAbsoluteLevel.restype = ctypes.c_int32
+        sky.SLSSpaceSetAbsoluteLevel.argtypes = [ctypes.c_int32, ctypes.c_uint64, ctypes.c_int32]
+        sky.SLSShowSpaces.restype = None
+        sky.SLSShowSpaces.argtypes = [ctypes.c_int32, ctypes.c_void_p]
+        sky.SLSSpaceAddWindowsAndRemoveFromSpaces.restype = None
+        sky.SLSSpaceAddWindowsAndRemoveFromSpaces.argtypes = [
+            ctypes.c_int32, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int32,
+        ]
+        connection = sky.SLSMainConnectionID()
+        space = sky.SLSSpaceCreate(connection, 1, None)
+        if not space:
+            raise OSError("SLSSpaceCreate returned no space")
+        sky.SLSSpaceSetAbsoluteLevel(connection, space, SKY_SPACE_LEVEL)
+        spaces = NSArray.arrayWithObject_(space)
+        sky.SLSShowSpaces(connection, objc.pyobjc_id(spaces))
+        windows = NSArray.arrayWithObject_(window_number)
+        sky.SLSSpaceAddWindowsAndRemoveFromSpaces(
+            connection, space, objc.pyobjc_id(windows), 7
+        )
+        return True
+    except Exception as e:
+        if sky is not None and space:
+            try:
+                sky.SLSSpaceDestroy.argtypes = [ctypes.c_int32, ctypes.c_uint64]
+                sky.SLSSpaceDestroy(connection, space)
+            except Exception:
+                pass
+        logger.warning(f"pill stays an ordinary window during Space switches: {e}")
+        return False
+
+
 class PillView(NSView):
     """
     The pill body: a flat dark fill plus a thin light hairline rim, drawn
@@ -361,7 +432,8 @@ class OverlayView(NSView):
 
             # Render layers at the screen's backing scale so small text stays
             # crisp (a layer at 1x looks pixelated on a Retina display).
-            scale = NSScreen.mainScreen().backingScaleFactor()
+            screen = _screen()
+            scale = screen.backingScaleFactor() if screen is not None else 2.0
             for v in (surface, glyph):
                 if v.layer() is not None:
                     v.layer().setContentsScale_(scale)
@@ -682,8 +754,8 @@ class Overlay:
         timer.start()
 
     def _end_flash(self, gen):
-        if gen != self._gen:
-            return  # a later flash owns the pill now
+        if not self._flashing or gen != self._gen:
+            return  # already ended, or a later flash owns the pill now
         self._flashing = False
         self._render_base()
 
@@ -691,21 +763,30 @@ class Overlay:
         # Bottom-left of the glyph-sized pill on screen. The panel is a fixed
         # wide box centered on the same point, so a wider error pill grows
         # symmetrically without moving the window.
-        sf = NSScreen.mainScreen().frame()
+        screen = _screen()
+        if screen is None:
+            return None
+        sf = screen.frame()
         x = sf.origin.x + (sf.size.width - W) / 2
         y = sf.origin.y + MARGIN - H
         return x, y
 
     def _panel_origin(self):
-        x, y = self._center()
+        pos = self._center()
+        if pos is None:
+            return None
+        x, y = pos
         return NSMakePoint(x - (PANEL_W - W) / 2.0, y - PAD)
 
-    def _ensure_panel(self):
+    def _ensure_panel(self, origin=None):
         # Build the panel once and keep it alive (hidden at alpha 0) between
         # cycles — no per-cycle teardown/recreate.
         if self._panel is not None:
             return
-        origin = self._panel_origin()
+        if origin is None:
+            origin = self._panel_origin()
+            if origin is None:
+                return
         panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
             NSMakeRect(origin.x, origin.y, PANEL_W, PANEL_H),
             # Non-activating: a panel from a background app that never takes
@@ -730,17 +811,21 @@ class Overlay:
         view = OverlayView.alloc().initWithFrame_(NSMakeRect(0, 0, PANEL_W, PANEL_H))
         panel.setContentView_(view)
         panel.orderFrontRegardless()
+        _lift_above_spaces(panel)
 
         self._panel = panel
         self._view = view
 
     def _show(self, mode, label, message=None, queued=0):
         _init_colors()
-        self._ensure_panel()
+        origin = self._panel_origin()
+        if origin is None:
+            return
+        self._ensure_panel(origin)
         self._hiding = False
         self._gen += 1
 
-        self._panel.setFrameOrigin_(self._panel_origin())
+        self._panel.setFrameOrigin_(origin)
         # Back on top on every show: since the last one the user may have
         # switched Spaces or another app may have raised a window this high.
         self._panel.orderFrontRegardless()
@@ -775,6 +860,8 @@ class Overlay:
         if not self._panel or self._hiding:
             return
         self._hiding = True
+        self._gen += 1
+        hide_gen = self._gen
 
         # The pill shrinks to a circle: glyphs left at the split positions
         # would sit outside it for the fade.
@@ -786,11 +873,13 @@ class Overlay:
         NSAnimationContext.beginGrouping()
         ctx = NSAnimationContext.currentContext()
         ctx.setDuration_(EXPAND_OUT)
-        ctx.setCompletionHandler_(self._on_hide_done)
+        ctx.setCompletionHandler_(lambda: self._on_hide_done(hide_gen))
         self._panel.animator().setAlphaValue_(0.0)
         NSAnimationContext.endGrouping()
 
-    def _on_hide_done(self):
+    def _on_hide_done(self, gen=None):
+        if gen is not None and gen != self._gen:
+            return
         if self._hiding and self._timer is not None:
             self._timer.invalidate()
             self._timer = None

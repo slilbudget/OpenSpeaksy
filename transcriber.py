@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import selectors
 import socket
 import ssl
 import struct
@@ -12,7 +13,7 @@ import uuid
 import wave
 from typing import NamedTuple
 from urllib.error import URLError, HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPSHandler, Request, build_opener
 
 import numpy as np
 
@@ -337,6 +338,129 @@ def _is_connect_failure(error):
     return isinstance(reason, OSError) and reason.errno in _CONNECT_FAILURE_ERRNOS
 
 
+# Happy Eyeballs (RFC 8305) instead of socket.create_connection, which tries
+# the provider's addresses one after another and gives each the whole request
+# timeout. Seen live 2026-12-07: the first two takes after the lid opened took
+# 61 s each with nothing in the log: two IPv6 addresses waited 30 s apiece
+# before IPv4 answered at once. Here a new address joins the race every
+# CONNECT_ATTEMPT_DELAY_SEC (at once when one fails), families alternate, and
+# the first to connect wins.
+CONNECT_ATTEMPT_DELAY_SEC = 0.25
+# Budget for the whole race. A dead network then fails in seconds as ETIMEDOUT,
+# a connect failure (pause and retry later), not a 30 s wait per address.
+CONNECT_TIMEOUT_SEC = 10.0
+# A connection slower than this, or won by a later address, is logged.
+CONNECT_LOG_AFTER_SEC = 1.0
+# A request slower than this is logged with its time (never its content).
+SLOW_REQUEST_LOG_SEC = 5.0
+
+
+def _interleaved(infos):
+    """Alternate address families, starting with the resolver's first choice."""
+    if not infos:
+        return []
+    first = infos[0][0]
+    preferred = [info for info in infos if info[0] == first]
+    others = [info for info in infos if info[0] != first]
+    ordered = []
+    for index in range(max(len(preferred), len(others))):
+        ordered.extend(group[index] for group in (preferred, others) if index < len(group))
+    return ordered
+
+
+def _connect_fast(address, timeout=None, source_address=None, *_args, **_kwargs):
+    """Drop-in for socket.create_connection that races the host's addresses."""
+    host, port = address[0], address[1]
+    started = time.monotonic()
+    infos = _interleaved(socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM))
+    if not infos:
+        raise OSError(f"getaddrinfo returned no addresses for {host}")
+    budget = CONNECT_TIMEOUT_SEC if timeout is None else min(timeout, CONNECT_TIMEOUT_SEC)
+    deadline = started + budget
+    selector = selectors.DefaultSelector()
+    attempts = []
+    last_error = None
+    next_start = started
+    winner = None
+    try:
+        while winner is None:
+            now = time.monotonic()
+            if len(attempts) < len(infos) and (now >= next_start or not selector.get_map()):
+                family, kind, proto, _, sockaddr = infos[len(attempts)]
+                attempts.append(sockaddr)
+                sock = None
+                try:
+                    sock = socket.socket(family, kind, proto)
+                    sock.setblocking(False)
+                    if source_address:
+                        sock.bind(source_address)
+                    code = sock.connect_ex(sockaddr)
+                    if code not in (0, errno.EINPROGRESS, errno.EWOULDBLOCK):
+                        raise OSError(code, os.strerror(code))
+                    selector.register(sock, selectors.EVENT_WRITE, (family, len(attempts) - 1))
+                    next_start = now + CONNECT_ATTEMPT_DELAY_SEC
+                except OSError as error:
+                    last_error = error
+                    if sock is not None:
+                        sock.close()
+                    next_start = now
+                continue
+            if not selector.get_map():
+                break
+            if now >= deadline:
+                last_error = OSError(errno.ETIMEDOUT, f"connect to {host} timed out")
+                break
+            until = deadline
+            if len(attempts) < len(infos):
+                until = min(until, next_start)
+            for key, _ in selector.select(max(0.0, until - now)):
+                sock = key.fileobj
+                selector.unregister(sock)
+                code = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                if code == 0 and winner is None:
+                    winner = sock
+                    family, won_at = key.data
+                    continue
+                if code:
+                    last_error = OSError(code, os.strerror(code))
+                    next_start = time.monotonic()
+                sock.close()
+    finally:
+        for key in list(selector.get_map().values()):
+            key.fileobj.close()
+        selector.close()
+    if winner is None:
+        raise last_error or OSError(f"could not connect to {host}")
+    winner.setblocking(True)
+    winner.settimeout(timeout)
+    elapsed = time.monotonic() - started
+    if elapsed >= CONNECT_LOG_AFTER_SEC or won_at > 0:
+        version = 6 if family == socket.AF_INET6 else 4
+        logger.info(
+            f"connected to {host} over IPv{version} in {elapsed:.2f}s "
+            f"(address {won_at + 1} of {len(infos)})"
+        )
+    return winner
+
+
+class _FastConnectHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = _connect_fast
+
+
+class _FastConnectHTTPSHandler(HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_FastConnectHTTPSConnection, req, context=self._context)
+
+
+_OPENER = build_opener(_FastConnectHTTPSHandler())
+
+
+def urlopen(request, timeout):
+    return _OPENER.open(request, timeout=timeout)
+
+
 def is_capacity_shortage(error):
     """
     True for a provider-side capacity refusal rather than a spent quota.
@@ -416,9 +540,13 @@ def _request_json(
     # class then stops at its own max_attempts below.
     for attempt in range(1, max(REQUEST_MAX_ATTEMPTS, CAPACITY_MAX_ATTEMPTS) + 1):
         response = None
+        started = time.monotonic()
         try:
             response = urlopen(request, timeout=timeout or REQUEST_TIMEOUT_SEC)
             result = json.loads(response.read().decode())
+            elapsed = time.monotonic() - started
+            if elapsed >= SLOW_REQUEST_LOG_SEC:
+                logger.info(f"{label} took {elapsed:.1f}s")
             return validate(result) if validate is not None else result
         except Exception as error:
             capacity = isinstance(error, HTTPError) and is_capacity_shortage(error)

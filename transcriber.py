@@ -3,14 +3,17 @@ import http.client
 import json
 import logging
 import os
+import queue
 import re
 import selectors
 import socket
 import ssl
 import struct
+import threading
 import time
 import uuid
 import wave
+from concurrent.futures import Future
 from typing import NamedTuple
 from urllib.error import URLError, HTTPError
 from urllib.request import HTTPSHandler, Request, build_opener
@@ -39,10 +42,9 @@ CHAT_TIMEOUT_CHARS_PER_SEC = 200
 # is the one signal that separates the two, and only this side can see it.
 MAX_UPLOAD_BYTES = 80 * 1024 * 1024
 REQUEST_MAX_ATTEMPTS = 3
-# A connect-phase failure means the request never reached the provider.
-# Each attempt burns the full socket timeout while DNS or the route is down,
-# so these get a single quick retry instead of the full server-error budget:
-# worst case per call drops from ~95 s to ~62 s when the network is dead.
+# A connect-phase failure means the request never reached the provider: DNS or
+# the route is down. One quick retry (CONNECT_TIMEOUT_SEC each), then the take
+# waits in the queue instead of keeping the spinner up.
 CONNECT_MAX_ATTEMPTS = 2
 RETRY_DELAYS_SEC = (0.5, 1.5)
 # Mistral answers a capacity shortage with HTTP 429 code 3505
@@ -124,11 +126,21 @@ MISTRAL_CHAT_ENDPOINT = "https://api.mistral.ai/v1/chat/completions"
 MISTRAL_MODEL = os.environ.get("MISTRAL_MODEL", "voxtral-small-transcribe-3")
 # Transcribe 3 is a preview: on 2026-11-09 this account's access to it dropped
 # to 0 requests/min without notice, and a dictation sat unrecognized in the
-# queue. A refused take goes to the stable Transcribe 2 model instead, and after
+# queue. A refused take goes to the older Transcribe 2 model instead, and after
 # a quota or access refusal the primary is skipped for a while, so each
-# dictation does not pay for a request that is certain to fail.
-MISTRAL_FALLBACK_MODEL = os.environ.get("MISTRAL_FALLBACK_MODEL", "voxtral-mini-2602").strip()
+# dictation does not pay for a request that is certain to fail. The alias, not
+# voxtral-mini-2602 behind it: Mistral retires that one on 2027-04-30.
+MISTRAL_FALLBACK_MODEL = os.environ.get("MISTRAL_FALLBACK_MODEL", "voxtral-mini-latest").strip()
 PRIMARY_STT_SKIP_SEC = 300
+# A primary model that has not answered by now has probably hung: the fallback
+# gets the same request in parallel and the first text wins, instead of the
+# user waiting out the whole timeout first. Measured on ~700 live takes,
+# 2026-12: 99% of those under 30 s of audio were back within 2 s, a 2-4 min
+# one within 6 s; the three that hung took 13-36 s.
+HEDGE_AFTER_SEC = 3.0
+HEDGE_AFTER_SEC_PER_AUDIO_MIN = 3.0
+# The slowest upload still counted as one under way (1 Mbit/s); see _first_answer.
+HEDGE_UPLOAD_BYTES_PER_SEC = 125_000
 _primary_stt_skip_until = 0.0
 # Measured 2026-10-29 on 18 dictations (jargon, commands, questions, injection
 # lines): mistral-large-4 was the only model with no wrong meaning ("крео
@@ -147,6 +159,12 @@ TRANSLATION_REASONING_EFFORT = os.environ.get(
 ).strip()
 # Non-reasoning models answer reasoning_effort with HTTP 400.
 _REASONING_MODEL_PREFIXES = ("mistral-large-4", "magistral")
+# The same parallel request for a translation, later: the fallback translates
+# noticeably worse, so it should only win when the primary has really hung.
+# Measured 2026-12-23 on mistral-large-4: 100 characters in 5-8 s, 870 in
+# 7-17 s, 3,700 in 21-25 s.
+TRANSLATION_HEDGE_AFTER_SEC = 12.0
+TRANSLATION_HEDGE_CHARS_PER_SEC = 200
 
 # Enough of an error body to hold a provider's explanation without letting a
 # hostile or broken endpoint push an unbounded string into the log and the UI.
@@ -351,6 +369,13 @@ CONNECT_ATTEMPT_DELAY_SEC = 0.25
 CONNECT_TIMEOUT_SEC = 10.0
 # A connection slower than this, or won by a later address, is logged.
 CONNECT_LOG_AFTER_SEC = 1.0
+# How long a connection waits for a fresh DNS answer when an earlier one is
+# known. Measured 2026-12-23: the router's first DNS server (IPv6) never
+# answered, so every lookup macOS had not cached took 3.1 s, one take in six
+# after a minute's pause. The provider's last addresses are used instead while
+# the lookup goes on for the next request (the idea of RFC 8767, serve stale).
+# Safe: TLS still checks the certificate against the name.
+DNS_WAIT_SEC = 0.2
 # A request slower than this is logged with its time (never its content).
 SLOW_REQUEST_LOG_SEC = 5.0
 
@@ -368,19 +393,82 @@ def _interleaved(infos):
     return ordered
 
 
+_dns_lock = threading.Lock()
+_dns_known = {}      # (host, port) -> the last getaddrinfo answer
+_dns_lookups = {}    # (host, port) -> Future of the lookup in progress
+
+
+def _lookup(host, port):
+    """The lookup in progress for this host, or a new one, on its own thread."""
+    key = (host, port)
+
+    def run():
+        try:
+            infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+            if not infos:
+                raise OSError(f"getaddrinfo returned no addresses for {host}")
+        except Exception as error:
+            with _dns_lock:
+                _dns_lookups.pop(key, None)
+            lookup.set_exception(error)
+        else:
+            with _dns_lock:
+                _dns_known[key] = infos
+                _dns_lookups.pop(key, None)
+            lookup.set_result(infos)
+
+    with _dns_lock:
+        lookup = _dns_lookups.get(key)
+        if lookup is None:
+            lookup = Future()
+            threading.Thread(target=run, name="dns-lookup", daemon=True).start()
+            _dns_lookups[key] = lookup
+        return lookup
+
+
 def _connect_fast(address, timeout=None, source_address=None, *_args, **_kwargs):
-    """Drop-in for socket.create_connection that races the host's addresses."""
+    """
+    Drop-in for socket.create_connection: races the host's addresses, and does
+    not wait for a slow DNS server when the addresses are already known.
+    """
     host, port = address[0], address[1]
     started = time.monotonic()
-    infos = _interleaved(socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM))
-    if not infos:
-        raise OSError(f"getaddrinfo returned no addresses for {host}")
+    with _dns_lock:
+        known = _dns_known.get((host, port))
+    lookup = _lookup(host, port)
+    if known is None:
+        return _race(host, lookup.result(), timeout, source_address, started)
+    try:
+        infos = lookup.result(timeout=DNS_WAIT_SEC)
+    except Exception:
+        # Still waiting, or failed: DNS being down does not mean the route is.
+        logger.info(f"DNS slow or failing for {host}: using its last known addresses")
+        infos = known
+    try:
+        return _race(host, infos, timeout, source_address, started)
+    except OSError:
+        # Perhaps the provider moved, or this is another network. The answer
+        # skipped above is worth its wait now, if it brings new addresses.
+        if infos is not known:
+            raise
+        try:
+            fresh = lookup.result(timeout=CONNECT_TIMEOUT_SEC)
+        except Exception:
+            fresh = known
+        if {info[4] for info in fresh} == {info[4] for info in known}:
+            raise
+        return _race(host, fresh, timeout, source_address, time.monotonic())
+
+
+def _race(host, infos, timeout, source_address, started):
+    """Connect to whichever address answers first (Happy Eyeballs, above)."""
+    infos = _interleaved(infos)
     budget = CONNECT_TIMEOUT_SEC if timeout is None else min(timeout, CONNECT_TIMEOUT_SEC)
-    deadline = started + budget
+    next_start = time.monotonic()
+    deadline = next_start + budget
     selector = selectors.DefaultSelector()
     attempts = []
     last_error = None
-    next_start = started
     winner = None
     try:
         while winner is None:
@@ -443,10 +531,21 @@ def _connect_fast(address, timeout=None, source_address=None, *_args, **_kwargs)
     return winner
 
 
+# Set by _first_answer on the thread that makes the call: on_sent().
+_provider_call = threading.local()
+
+
 class _FastConnectHTTPSConnection(http.client.HTTPSConnection):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._create_connection = _connect_fast
+
+    def getresponse(self):
+        # Called once the whole request has been sent (see _first_answer).
+        on_sent = getattr(_provider_call, "on_sent", None)
+        if on_sent is not None:
+            on_sent()
+        return super().getresponse()
 
 
 class _FastConnectHTTPSHandler(HTTPSHandler):
@@ -530,8 +629,8 @@ def _request_json(
 ):
     """
     Execute one provider request with bounded retries for transport failures,
-    throttling, and temporary server errors. Authentication and other 4xx
-    failures are deliberately not retried.
+    throttling, and temporary server errors (RETRYABLE_HTTP_CODES).
+    Authentication and other 4xx failures are deliberately not retried.
 
     Set retry_throttling=False when the caller has somewhere better to go on a
     429 — falling back to another model beats waiting out this one's window.
@@ -593,6 +692,76 @@ def _request_json(
                     pass
 
     raise AssertionError("request retry loop exited unexpectedly")
+
+
+def _first_answer(primary, fallback, hedge_after, label, on_primary_error, upload_sec=0.0):
+    """
+    primary(), or fallback() when it fails or has not answered within
+    hedge_after seconds. From then on both run and the first to succeed wins;
+    one failing leaves the other to finish. The loser's answer is dropped.
+
+    The clock starts when the request has been sent, or upload_sec after the
+    start at the latest: a slow uplink is not a hung model, and a second
+    upload beside the first would only slow both down.
+
+    on_primary_error(error, hedged) raises when the fallback could not do better.
+    """
+    outcomes = queue.SimpleQueue()
+    sent = object()
+
+    def start(call, is_primary):
+        def run():
+            if is_primary:
+                _provider_call.on_sent = lambda: outcomes.put(sent)
+            try:
+                outcomes.put((is_primary, call(), None))
+            except Exception as error:
+                outcomes.put((is_primary, None, error))
+
+        threading.Thread(target=run, name="provider-call", daemon=True).start()
+
+    start(primary, True)
+    deadline = time.monotonic() + upload_sec + hedge_after
+    running = 1
+    hedged = False
+    errors = {}
+    while True:
+        try:
+            outcome = outcomes.get(
+                timeout=None if hedged else max(0.0, deadline - time.monotonic())
+            )
+        except queue.Empty:
+            logger.info(f"{label}: the main model is slow to answer, asking the fallback too")
+            start(fallback, False)
+            hedged = True
+            running += 1
+            continue
+        if outcome is sent:
+            deadline = min(deadline, time.monotonic() + hedge_after)
+            continue
+        is_primary, text, error = outcome
+        running -= 1
+        if error is None:
+            if hedged and running:
+                logger.info(f"{label}: the {'main' if is_primary else 'fallback'} model answered first")
+            return text
+        errors[is_primary] = error
+        if is_primary:
+            on_primary_error(error, hedged)
+            if not hedged:
+                start(fallback, False)
+                hedged = True
+                running += 1
+        if not running:
+            # An outage outranks whatever the other call died of: it means
+            # "wait for the network", and does not count against the take.
+            # Otherwise the fallback has the last word, whichever ended last:
+            # an empty text from one model alone must not quarantine a take
+            # the other never got to hear.
+            raise next(
+                (e for e in errors.values() if isinstance(e, ProviderUnavailableError)),
+                errors[False],
+            )
 
 
 def _transcription_text(result, wav_path):
@@ -958,30 +1127,43 @@ class Transcriber:
         return lower in HALLUCINATIONS
 
     def transcribe_wav_sync(self, wav_path, language=None):
-        global _primary_stt_skip_until
         vocabulary = load_vocabulary()
         fallback = MISTRAL_FALLBACK_MODEL if MISTRAL_FALLBACK_MODEL != MISTRAL_MODEL else ""
-        if fallback and time.monotonic() < _primary_stt_skip_until:
-            text = self._transcribe_with_terms(wav_path, language, vocabulary, fallback)
+
+        def ask(model, fail_fast=False):
+            return self._transcribe_with_terms(
+                wav_path, language, vocabulary, model, fail_fast=fail_fast
+            )
+
+        def primary_failed(error, hedged):
+            global _primary_stt_skip_until
+            code = getattr(error, "code", None)
+            # A rejected key fails on every model; an oversized upload too. No
+            # network: a fallback not yet asked would fail the same way.
+            if code == 401 or (
+                isinstance(error, RequestRejectedError)
+                and not isinstance(error, NothingRecognizedError)
+            ) or (isinstance(error, ProviderUnavailableError) and not hedged):
+                raise error
+            if code == 403 or (code == 429 and not is_capacity_shortage(error)):
+                _primary_stt_skip_until = time.monotonic() + PRIMARY_STT_SKIP_SEC
+            logger.warning(f"transcription on {MISTRAL_MODEL} failed, using {fallback}: {error}")
+
+        if not fallback:
+            text = ask(MISTRAL_MODEL)
+        elif time.monotonic() < _primary_stt_skip_until:
+            text = ask(fallback)
         else:
-            try:
-                text = self._transcribe_with_terms(
-                    wav_path, language, vocabulary, MISTRAL_MODEL, fail_fast=bool(fallback)
-                )
-            except ProviderUnavailableError:
-                raise  # no network: the fallback would fail the same way
-            except TranscriptionError as e:
-                code = getattr(e, "code", None)
-                # A rejected key fails on every model; an oversized upload too.
-                if not fallback or code == 401 or (
-                    isinstance(e, RequestRejectedError)
-                    and not isinstance(e, NothingRecognizedError)
-                ):
-                    raise
-                if code == 403 or (code == 429 and not is_capacity_shortage(e)):
-                    _primary_stt_skip_until = time.monotonic() + PRIMARY_STT_SKIP_SEC
-                logger.warning(f"transcription on {MISTRAL_MODEL} failed, using {fallback}: {e}")
-                text = self._transcribe_with_terms(wav_path, language, vocabulary, fallback)
+            # 16 kHz mono 16-bit: 32,000 bytes per second of audio.
+            size = os.path.getsize(wav_path)
+            text = _first_answer(
+                lambda: ask(MISTRAL_MODEL, fail_fast=True),
+                lambda: ask(fallback),
+                HEDGE_AFTER_SEC + size / 32000 / 60 * HEDGE_AFTER_SEC_PER_AUDIO_MIN,
+                "transcription",
+                primary_failed,
+                upload_sec=size / HEDGE_UPLOAD_BYTES_PER_SEC,
+            )
 
         # A phrase blocklist alone would silently discard legitimate dictation
         # such as "Thank you". Filter known model artifacts only when the WAV
@@ -1072,7 +1254,7 @@ class Transcriber:
         audio_minutes = len(wav_data) / 32000 / 60
         return _request_json(
             req,
-            "Mistral transcription",
+            f"Mistral transcription ({model or MISTRAL_MODEL})",
             validate=lambda result: _transcription_text(result, wav_path),
             timeout=REQUEST_TIMEOUT_SEC
             + audio_minutes * TRANSCRIPTION_TIMEOUT_SEC_PER_AUDIO_MIN,
@@ -1091,27 +1273,38 @@ class Transcriber:
         fallback = MISTRAL_TRANSLATION_FALLBACK_MODEL
         if fallback == MISTRAL_TRANSLATION_MODEL:
             fallback = ""
-        try:
-            # With a fallback at hand, a busy primary is not worth the ~30 s
-            # capacity ladder: one refusal and the other model gets the text.
-            return self._chat_completion(
+
+        def primary_failed(error, hedged):
+            # A rejected key fails on every model. No network: a fallback not
+            # yet asked would fail the same way.
+            if getattr(error, "code", None) == 401 or (
+                isinstance(error, ProviderUnavailableError) and not hedged
+            ):
+                raise error
+            logger.warning(
+                f"translation on {MISTRAL_TRANSLATION_MODEL} failed, using {fallback}: {error}"
+            )
+
+        if not fallback:
+            return self._chat_completion(system_prompt, message, label="translate")
+        return _first_answer(
+            # With a fallback at hand, one refusal or timeout is enough: the
+            # other model gets the text instead of a second try here.
+            lambda: self._chat_completion(
                 system_prompt, message, label="translate",
-                capacity_max_attempts=1 if fallback else CAPACITY_MAX_ATTEMPTS,
-            )
-        except ProviderUnavailableError:
-            raise  # no network: the fallback would fail the same way
-        except TranscriptionError as e:
-            # A rejected key fails on every model.
-            if not fallback or getattr(e, "code", None) == 401:
-                raise
-            logger.warning(f"translation on {MISTRAL_TRANSLATION_MODEL} failed, using {fallback}: {e}")
-            return self._chat_completion(
+                capacity_max_attempts=1, request_max_attempts=1,
+            ),
+            lambda: self._chat_completion(
                 system_prompt, message, label="translate fallback", model=fallback
-            )
+            ),
+            TRANSLATION_HEDGE_AFTER_SEC + len(russian_text) / TRANSLATION_HEDGE_CHARS_PER_SEC,
+            "translation",
+            primary_failed,
+        )
 
     def _chat_completion(
         self, system_prompt, user_text, label, model=None,
-        capacity_max_attempts=CAPACITY_MAX_ATTEMPTS,
+        capacity_max_attempts=CAPACITY_MAX_ATTEMPTS, request_max_attempts=REQUEST_MAX_ATTEMPTS,
     ):
         if not MISTRAL_API_KEY:
             raise TranscriptionError("Mistral API key is not configured")
@@ -1147,4 +1340,5 @@ class Transcriber:
             retry_throttling=False,
             timeout=REQUEST_TIMEOUT_SEC + len(user_text) / CHAT_TIMEOUT_CHARS_PER_SEC,
             capacity_max_attempts=capacity_max_attempts,
+            request_max_attempts=request_max_attempts,
         )

@@ -583,7 +583,7 @@ def test_a_mic_that_fails_to_start_lets_a_waiting_paste_through(q, monkeypatch):
     assert drains == [1]
 
 
-def test_a_key_pressed_during_the_paste_turns_it_into_a_copy(monkeypatch):
+def test_a_key_pressed_during_the_paste_stops_the_command_v(monkeypatch):
     """The drain looked at the keys a moment before; ⌘V must look again."""
     posted, copied = [], []
     monkeypatch.setattr(main, "copy_to_clipboard", copied.append)
@@ -592,8 +592,42 @@ def test_a_key_pressed_during_the_paste_turns_it_into_a_copy(monkeypatch):
     monkeypatch.setattr(main.time, "sleep", lambda s: None)
     monkeypatch.setattr(main, "_modifiers_held", lambda: True)
 
-    assert main.paste_text("x") is False
+    assert main.paste_text("x") is None            # wait for the key, not a refusal
     assert copied == ["x"] and posted == []
+
+
+def test_a_paste_interrupted_by_a_key_goes_in_when_it_comes_up(q, monkeypatch):
+    """
+    Live, 2026-12: the next take started in the 50 ms before ⌘V, and the text
+    was left in the clipboard with "Copied · ⌘V" instead of being pasted.
+    """
+    answers = [None, True]
+    pasted = []
+
+    def paste(text):
+        answer = answers.pop(0)
+        if answer:
+            pasted.append(text)
+        return answer
+
+    timers = _held_timers(monkeypatch)
+    monkeypatch.setattr(main, "paste_text", paste)
+    copied = []
+    monkeypatch.setattr(main, "copy_to_clipboard", copied.append)
+    a, b, c = q.queue(1), q.queue(2), q.queue(3)
+    main._jobs[2].done, main._jobs[2].text = True, "two "
+    q.finish(1, "one ")
+
+    assert list(main._jobs) == [1, 2, 3]           # back in the spoken order
+    assert a.exists() and b.exists()
+    assert pasted == [] and copied == []
+    assert not any(event[0] == "notice" for event in q.overlay.events)
+    assert len(timers) == 1
+
+    timers[0]()                                    # the key is up by now
+    assert pasted == ["one\n\ntwo "]
+    assert list(main._jobs) == [3]
+    assert not a.exists() and not b.exists() and c.exists()
 
 
 def test_cancel_leaves_a_done_take_to_paste(q, monkeypatch):

@@ -40,6 +40,39 @@ def test_shutdown_preserves_active_recording(monkeypatch, tmp_path):
     assert main.current_mode is None
 
 
+def test_recovery_cannot_delete_the_file_a_shutdown_is_writing(monkeypatch, tmp_path):
+    """recover_pending_recordings removes every .tmp while _save_gate is free."""
+    class StubRecorder:
+        def stop(self):
+            return np.full(main.MIN_AUDIO_SAMPLES, 0.1, dtype=np.float32)
+
+    pending, fallback = tmp_path / "pending", tmp_path / "fallback"
+    write = main.write_wav
+
+    def write_with_recovery_midway(audio, path):
+        write(audio, path)
+        main.recover_pending_recordings()
+
+    def exit_process(code):
+        raise ExitCalled(code)
+
+    monkeypatch.setattr(main, "PENDING_DIR", pending)
+    monkeypatch.setattr(main, "FALLBACK_PENDING_DIR", fallback)
+    monkeypatch.setattr(main, "state", "recording")
+    monkeypatch.setattr(main, "current_mode", main.MODE_DICTATE)
+    monkeypatch.setattr(main, "recorder", StubRecorder())
+    monkeypatch.setattr(main, "write_wav", write_with_recovery_midway)
+    monkeypatch.setattr(main.os, "_exit", exit_process)
+
+    with pytest.raises(ExitCalled):
+        main.handle_shutdown(15, None)
+
+    assert len(list(pending.glob("*.wav"))) == 1
+    assert not fallback.exists()
+    assert main._save_gate.acquire(blocking=False)      # and free again
+    main._save_gate.release()
+
+
 def test_signal_waiter_routes_sigterm_to_preserving_shutdown(monkeypatch):
     calls = []
 

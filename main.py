@@ -130,9 +130,9 @@ SHUTDOWN_SAVE_WAIT_SEC = 2.0
 PENDING_AGE_WARN_DAYS = 7
 
 # Unattended disk hygiene. A recording that no longer transcribes is not worth
-# keeping forever: it is retried every PENDING_RETRY_POLL_SEC, and each attempt
-# spends a rate-limit slot that live dictation needs. Two independent limits,
-# because the two failure shapes differ:
+# keeping forever: it is retried on the PENDING_RETRY_BACKOFF_SEC schedule, and
+# each attempt spends a rate-limit slot that live dictation needs. Two
+# independent limits, because the two failure shapes differ:
 #   - a file the provider keeps refusing gets set aside after N consecutive
 #     recovery failures, so a single poison recording stops costing requests;
 #   - anything still pending after N days is deleted outright, which is the
@@ -336,20 +336,22 @@ def handle_shutdown(signum, _frame):
             _jobs.clear()
             current_hotkey = None
             current_mode = None
+
+        if was_recording:
+            try:
+                audio = recorder.stop()
+                if len(audio) >= MIN_AUDIO_SAMPLES:
+                    path = save_recording_with_fallback(audio, mode)
+                    log(f"shutdown preserved recording: {path.name}")
+                else:
+                    log(f"shutdown: recording held only {len(audio)} samples, nothing to keep")
+            except Exception as e:
+                log(f"shutdown recording preservation error: {e}")
     finally:
+        # Held through the save above: recovery takes a free gate as leave to
+        # delete every .tmp, including the one being written.
         if saving:
             _save_gate.release()
-
-    if was_recording:
-        try:
-            audio = recorder.stop()
-            if len(audio) >= MIN_AUDIO_SAMPLES:
-                path = save_recording_with_fallback(audio, mode)
-                log(f"shutdown preserved recording: {path.name}")
-            else:
-                log(f"shutdown: recording held only {len(audio)} samples, nothing to keep")
-        except Exception as e:
-            log(f"shutdown recording preservation error: {e}")
 
     log(f"received signal {signum}, exiting")
     os._exit(128 + signum)
@@ -565,9 +567,9 @@ def pending_retry_loop():
     unprompted paste.
 
     The clipboard gate is taken inside recover_pending_recordings, around the
-    glob and the clipboard write, never across the transcription calls. Holding it across the transcription calls would
-    block a live dictation's paste for as long as the provider takes on every
-    queued file — long enough for the watchdog to void that dictation.
+    glob and the clipboard write. Holding it across the transcription calls
+    would block a live dictation's paste for as long as the provider takes on
+    every queued file — long enough for the watchdog to void that dictation.
     """
     while True:
         time.sleep(PENDING_RETRY_POLL_SEC)
@@ -654,8 +656,10 @@ _paste_refused_at_start = False
 
 def paste_text(text):
     """
-    Copy, then ⌘V. False when the ⌘V was not posted; the text is on the
-    clipboard by then unless the copy itself raised.
+    Copy, then ⌘V. True once posted. None when a modifier went down in the
+    meantime: nothing is wrong, the paste only has to wait for the key. False
+    when it cannot be posted; the text is on the clipboard by then unless the
+    copy itself raised.
     """
     global _last_paste_at
     try:
@@ -668,8 +672,7 @@ def paste_text(text):
         # The drain checked the modifiers before it got here; a key pressed
         # since (the next take, a stop tap) would turn this into ⌥⌘V.
         if _modifiers_held():
-            log("paste skipped: a modifier went down just before it")
-            return False
+            return None
 
         for press in (True, False):
             e = CGEventCreateKeyboardEvent(None, V_KEY, press)
@@ -1057,6 +1060,36 @@ def _drain_recheck():
     _drain_ready_jobs()
 
 
+def _arm_drain_recheck():
+    """
+    Look again shortly: the key-up that should release a held paste can arrive
+    before the system's own modifier state catches up, and a stuck key has to
+    be noticed.
+    """
+    global _drain_recheck_armed
+    with state_lock:
+        if _drain_recheck_armed:
+            return
+        _drain_recheck_armed = True
+    try:
+        timer = threading.Timer(DRAIN_RECHECK_SEC, _drain_recheck)
+        timer.daemon = True
+        timer.start()
+    except Exception as e:
+        with state_lock:
+            _drain_recheck_armed = False
+        log(f"drain recheck start error: {e}")
+
+
+def _requeue(jobs):
+    """Put takes a drain has just taken back at the head of the queue."""
+    with state_lock:
+        later = list(_jobs.values())
+        _jobs.clear()
+        for job in jobs + later:
+            _jobs[job.id] = job
+
+
 def _copy_only(text):
     try:
         copy_to_clipboard(text)
@@ -1076,14 +1109,13 @@ def _drain_ready_jobs():
     happens under _clipboard_gate, which is also what recovery takes before it
     looks at the disk: it can never see a file whose job has just left _jobs.
     """
-    global _drain_recheck_armed, _held_since
+    global _held_since
     with _clipboard_gate:
         ready = []
         # Settle before looking at the keys, so the look is as close to the
         # ⌘V as it can be.
         _settle_clipboard()
         held = _modifiers_held()
-        rearm = False
         overdue = False
         with state_lock:
             head = next(iter(_jobs.values()), None)
@@ -1102,20 +1134,8 @@ def _drain_ready_jobs():
                         break
                     del _jobs[job.id]
                     ready.append(job)
-            elif waiting and not _drain_recheck_armed:
-                # Look again shortly: the key-up that should release this
-                # paste can arrive before the system's own modifier state
-                # catches up, and a stuck key has to be noticed.
-                _drain_recheck_armed = rearm = True
-        if rearm:
-            try:
-                timer = threading.Timer(DRAIN_RECHECK_SEC, _drain_recheck)
-                timer.daemon = True
-                timer.start()
-            except Exception as e:
-                with state_lock:
-                    _drain_recheck_armed = False
-                log(f"drain recheck start error: {e}")
+        if waiting and not ready:
+            _arm_drain_recheck()
 
         texts = [job for job in ready if job.text and job.text.strip() and not job.notice]
         if texts:
@@ -1125,7 +1145,16 @@ def _drain_ready_jobs():
             combined = TAKE_SEPARATOR.join(
                 [job.text.rstrip() for job in texts[:-1]] + [texts[-1].text]
             )
-            if not overdue and paste_text(combined):
+            posted = False if overdue else paste_text(combined)
+            if posted is None:
+                # A key went down between the look above and the ⌘V, usually
+                # the next take starting: paste when it comes up, as if the
+                # look had already seen it.
+                _requeue(ready)
+                _arm_drain_recheck()
+                _refresh_overlay()
+                return
+            if posted:
                 log(f"pasted {len(combined)} chars from {len(texts)} take(s)")
                 delivered = True
             elif _copy_only(combined):

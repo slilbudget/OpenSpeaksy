@@ -27,6 +27,15 @@ def _no_personal_vocabulary(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _no_known_addresses():
+    """The DNS answers a test leaves behind must not serve the next one."""
+    import transcriber
+
+    transcriber._dns_known.clear()
+    transcriber._dns_lookups.clear()
+
+
+@pytest.fixture(autouse=True)
 def _no_held_keys(monkeypatch):
     """The real check reads this Mac's keyboard; tests decide it themselves."""
     import main

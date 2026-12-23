@@ -24,7 +24,7 @@ Start the next take while the last one is still transcribing: they paste in the 
 
 ## Install
 
-Requires macOS 13+ and a [Mistral API key](https://console.mistral.ai/api-keys) with **API pay-as-you-go** on (Admin → Subscription). Without it Mistral refuses the default model, Transcribe 3, and every take falls back to the older `voxtral-mini-2602`. Transcribe 3 costs about $0.004 per minute of audio.
+Requires macOS 13+ and a [Mistral API key](https://console.mistral.ai/api-keys) with **API pay-as-you-go** on (Admin → Subscription). Without it Mistral refuses the default model, Transcribe 3, and every take falls back to the older `voxtral-mini-latest`. Transcribe 3 costs about $0.004 per minute of audio.
 
 **With an AI agent** (Claude Code, Codex, Cursor). Paste:
 
@@ -50,9 +50,9 @@ Optional, in `~/Library/LaunchAgents/com.openspeaksy.plist` → `EnvironmentVari
 |:---|:---|:---|
 | `OPENSPEAKSY_DICTATE_LANGUAGE` | auto | Force a language, e.g. `en` |
 | `MISTRAL_MODEL` | `voxtral-small-transcribe-3` | Speech-to-text model |
-| `MISTRAL_FALLBACK_MODEL` | `voxtral-mini-2602` | Used when the main model refuses a take. Set it equal to `MISTRAL_MODEL` to turn it off |
+| `MISTRAL_FALLBACK_MODEL` | `voxtral-mini-latest` | Used when the main model refuses a take or takes too long to answer. Set it equal to `MISTRAL_MODEL` to turn it off |
 | `MISTRAL_TRANSLATION_MODEL` | `mistral-large-4` | Translation model |
-| `MISTRAL_TRANSLATION_FALLBACK_MODEL` | `ministral-8b-latest` | Used once when translation fails. Set it equal to `MISTRAL_TRANSLATION_MODEL` to turn it off |
+| `MISTRAL_TRANSLATION_FALLBACK_MODEL` | `ministral-8b-latest` | Used when translation fails or takes too long. Set it equal to `MISTRAL_TRANSLATION_MODEL` to turn it off |
 | `OPENSPEAKSY_COMMAND_MOOD` | `0` | `1`: Russian "проверю" → "проверь", unless the sentence has "я" or не/ни/если/когда/пока/чтобы/как within three words before the verb. For dictating to AI agents |
 
 Apply with:
